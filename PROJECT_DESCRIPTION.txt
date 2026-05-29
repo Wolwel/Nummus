@@ -1,0 +1,1007 @@
+================================================================================
+                    ПОВНИЙ ОПИС ПРОЄКТУ NUMMUS
+           Система управління фінансами з інтеграцією Monobank API
+================================================================================
+
+ДАТА СТВОРЕННЯ: 2026-03-31
+ПРИЗНАЧЕННЯ: Документація для нейромережі та курсової роботи з ООП
+
+
+================================================================================
+                        1. ТЕХНОЛОГІЧНИЙ СТЕК
+================================================================================
+
+Backend Framework: FastAPI 0.129.2 (Python)
+База даних: PostgreSQL 15 (Docker)
+ORM: SQLAlchemy 2.0.46
+Аутентифікація: JWT токени (python-jose)
+Хешування паролів: bcrypt через passlib
+HTTP клієнт: requests 2.32.5
+ASGI сервер: uvicorn 0.41.0
+Валідація: Pydantic 2.12.5
+Контейнеризація: Docker Compose
+
+
+================================================================================
+                        2. СТРУКТУРА ПРОЄКТУ
+================================================================================
+
+d:\Diploma\Nummus\
+├── backend/
+│   ├── app/
+│   │   ├── api/
+│   │   │   └── routers/
+│   │   │       ├── auth.py           # Реєстрація та логін
+│   │   │       ├── transactions.py   # Операції з транзакціями
+│   │   │       └── monobank.py       # Інтеграція з Monobank
+│   │   ├── core/
+│   │   │   ├── config.py             # Налаштування з .env
+│   │   │   ├── deps.py               # Dependency Injection
+│   │   │   └── security.py           # JWT та bcrypt
+│   │   ├── db/
+│   │   │   ├── base.py               # SQLAlchemy Base
+│   │   │   ├── session.py            # Database engine
+│   │   │   └── init_db.py            # Ініціалізація БД
+│   │   ├── models/
+│   │   │   ├── user.py               # Модель User
+│   │   │   ├── transaction.py        # Модель Transaction
+│   │   │   └── category.py           # Модель Category
+│   │   ├── schemas/
+│   │   │   └── auth.py               # Pydantic схеми
+│   │   ├── services/
+│   │   │   ├── monobank.py           # Клас MonobankService
+│   │   │   └── categorization.py     # MCC категоризація
+│   │   └── main.py                   # Точка входу FastAPI
+│   ├── .env                          # Секретні ключі
+│   └── requirements.txt              # Python залежності
+├── docker-compose.yml                # PostgreSQL контейнер
+├── frontend/                         # (порожня папка)
+├── docs/                             # (порожня папка)
+└── scripts/                          # (порожня папка)
+
+
+================================================================================
+                    3. МОДЕЛІ БАЗИ ДАНИХ (SQLAlchemy ORM)
+================================================================================
+
+--------------------------------------------------------------------------------
+3.1. МОДЕЛЬ User (models/user.py)
+--------------------------------------------------------------------------------
+
+ФАЙЛ: backend/app/models/user.py
+
+class User(Base):
+    """Модель користувача системи"""
+
+    __tablename__ = "users"
+
+    ПОЛЯ:
+    - id: Integer
+        * Primary Key
+        * Індексований
+        * Автоінкремент
+
+    - email: String
+        * Унікальний
+        * Індексований
+        * NOT NULL
+        * Використовується як логін
+
+    - password_hash: String
+        * NOT NULL
+        * Зберігає bcrypt хеш пароля
+        * Ніколи не зберігає пароль у відкритому вигляді
+
+    - monobank_token_encrypted: String
+        * Nullable (може бути None)
+        * Зберігає API токен Monobank користувача
+        * У майбутньому буде шифруватися
+
+ПРИЗНАЧЕННЯ:
+- Зберігання облікових даних користувачів
+- Аутентифікація через email/password
+- Зв'язок з транзакціями через user_id
+
+
+--------------------------------------------------------------------------------
+3.2. МОДЕЛЬ Transaction (models/transaction.py)
+--------------------------------------------------------------------------------
+
+ФАЙЛ: backend/app/models/transaction.py
+
+class Transaction(Base):
+    """Модель банківської транзакції з Monobank"""
+
+    __tablename__ = "transactions"
+
+    ПОЛЯ:
+    - id: Integer
+        * Primary Key
+        * Індексований
+
+    - user_id: Integer
+        * Foreign Key → users.id
+        * Зв'язок з власником транзакції
+        * NOT NULL
+
+    - amount: Integer
+        * NOT NULL
+        * Сума в копійках (наприклад, 10050 = 100.50 грн)
+        * Від'ємне значення = витрата
+        * Позитивне значення = дохід
+
+    - description: String
+        * Nullable
+        * Опис транзакції від банку
+        * Наприклад: "Покупка в АТБ", "Переказ від Івана"
+
+    - mcc: Integer
+        * Nullable
+        * Merchant Category Code
+        * Код категорії продавця за стандартом ISO 18245
+        * Використовується для автоматичної категоризації
+
+    - date: DateTime
+        * NOT NULL
+        * Дата та час транзакції
+        * Часовий пояс UTC
+
+    - category: String
+        * Nullable
+        * Назва категорії транзакції
+        * Наприклад: "Продукти", "Транспорт", "Розваги"
+
+ПРИЗНАЧЕННЯ:
+- Збереження історії транзакцій користувача
+- Автоматична категоризація витрат
+- Аналіз фінансової активності
+
+
+--------------------------------------------------------------------------------
+3.3. МОДЕЛЬ Category (models/category.py)
+--------------------------------------------------------------------------------
+
+ФАЙЛ: backend/app/models/category.py
+
+class Category(Base):
+    """Модель категорії витрат"""
+
+    __tablename__ = "categories"
+
+    ПОЛЯ:
+    - id: Integer
+        * Primary Key
+
+    - name: String
+        * Унікальний
+        * Індексований
+        * Назва категорії українською
+
+    - mcc_codes: String
+        * Зберігає список MCC кодів як рядок
+        * Формат: "5411,5499" або JSON
+
+ПРИЗНАЧЕННЯ:
+- Зберігання можливих категорій витрат
+- Мапінг MCC кодів на категорії
+- Налаштування правил категоризації
+
+
+================================================================================
+                    4. СИСТЕМА БЕЗПЕКИ (core/security.py)
+================================================================================
+
+ФАЙЛ: backend/app/core/security.py
+
+КОНСТАНТИ:
+----------
+SECRET_KEY = "super-secret-key-for-diploma"
+    * Секретний ключ для підпису JWT токенів
+    * У продакшені має братися з .env
+
+ALGORITHM = "HS256"
+    * Алгоритм підпису JWT
+    * HMAC з SHA-256
+
+ACCESS_TOKEN_EXPIRE_MINUTES = 1440
+    * Час життя токена = 24 години
+    * Після закінчення потрібен повторний логін
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+    * Контекст для роботи з bcrypt
+    * Використовує адаптивний алгоритм хешування
+
+
+ФУНКЦІЇ:
+--------
+
+1. get_password_hash(password: str) -> str
+   """Хешує пароль при реєстрації"""
+
+   ВХІД: Пароль у відкритому вигляді
+   ВИХІД: bcrypt хеш
+   ВИКОРИСТАННЯ: При створенні нового користувача
+
+   ПРИКЛАД:
+   password = "mySecretPass123"
+   hash = get_password_hash(password)
+   # hash = "$2b$12$Xw8KQP..."
+
+
+2. verify_password(plain_password: str, hashed_password: str) -> bool
+   """Перевіряє, чи співпадає введений пароль з хешем"""
+
+   ВХІД:
+   - plain_password: пароль від користувача
+   - hashed_password: хеш з бази даних
+   ВИХІД: True якщо пароль правильний, False якщо ні
+   ВИКОРИСТАННЯ: При логіні
+
+   ПРИКЛАД:
+   is_valid = verify_password("mySecretPass123", user.password_hash)
+   # is_valid = True
+
+
+3. create_access_token(data: dict) -> str
+   """Генерує JWT токен для авторизації"""
+
+   ВХІД: Словник з даними (зазвичай {"sub": str(user_id)})
+   ВИХІД: JWT токен (рядок)
+   ВИКОРИСТАННЯ: Після успішного логіну
+
+   АЛГОРИТМ:
+   1. Копіює вхідні дані
+   2. Додає час закінчення дії (exp)
+   3. Підписує JWT за допомогою SECRET_KEY
+   4. Повертає закодований токен
+
+   ПРИКЛАД:
+   token = create_access_token(data={"sub": "123"})
+   # token = "eyJhbGciOiJIUzI1NiIsInR5cCI6..."
+
+
+================================================================================
+                5. DEPENDENCY INJECTION (core/deps.py)
+================================================================================
+
+ФАЙЛ: backend/app/core/deps.py
+
+ІМПОРТИ:
+--------
+from fastapi.security import OAuth2PasswordBearer
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
+    * Вказує FastAPI, де знаходиться ендпоінт логіну
+    * Додає кнопку "Authorize" в Swagger UI
+    * Автоматично витягує токен з заголовка Authorization: Bearer <token>
+
+
+ФУНКЦІЇ:
+--------
+
+1. get_db() -> Generator
+   """Створює сесію бази даних для одного запиту"""
+
+   ПРИНЦИП РОБОТИ:
+   1. Відкриває з'єднання з БД (SessionLocal())
+   2. Yield повертає сесію
+   3. Після завершення запиту автоматично закриває з'єднання
+
+   ВИКОРИСТАННЯ:
+   @router.get("/users")
+   def get_users(db: Session = Depends(get_db)):
+       return db.query(User).all()
+
+
+2. get_current_user(token: str, db: Session) -> User
+   """Перевіряє JWT токен і повертає об'єкт User"""
+
+   ПАРАМЕТРИ:
+   - token: автоматично витягується з Authorization header
+   - db: автоматично створюється через get_db()
+
+   АЛГОРИТМ:
+   1. Розшифровує JWT токен за допомогою SECRET_KEY
+   2. Витягує user_id з payload (поле "sub")
+   3. Шукає користувача в БД по ID
+   4. Повертає об'єкт User
+   5. Якщо помилка на будь-якому кроці → HTTP 401 Unauthorized
+
+   ВИКЛЮЧЕННЯ:
+   - HTTPException(401) якщо токен невалідний
+   - HTTPException(401) якщо user_id відсутній
+   - HTTPException(401) якщо користувача не знайдено
+
+   ВИКОРИСТАННЯ:
+   @router.get("/profile")
+   def get_profile(user: User = Depends(get_current_user)):
+       return {"email": user.email}
+
+
+================================================================================
+                        6. API ЕНДПОІНТИ
+================================================================================
+
+BASE URL: http://localhost:8000
+
+
+--------------------------------------------------------------------------------
+6.1. AUTH ROUTER (api/routers/auth.py)
+--------------------------------------------------------------------------------
+
+ПРЕФІКС: /api/auth
+TAG: Auth
+
+
+ЕНДПОІНТ 1: POST /api/auth/register
+------------------------------------
+ПРИЗНАЧЕННЯ: Реєстрація нового користувача
+
+ВХІДНІ ДАНІ (JSON):
+{
+    "email": "user@example.com",
+    "password": "securePassword123"
+}
+
+СХЕМА: UserCreate (Pydantic)
+
+АЛГОРИТМ:
+1. Перевіряє, чи email вже існує в БД
+2. Якщо існує → HTTP 400 "Такий email вже зареєстровано"
+3. Хешує пароль через get_password_hash()
+4. Створює новий запис User:
+   - email = вхідний email
+   - password_hash = хеш пароля
+   - monobank_token_encrypted = NULL
+5. Зберігає в БД (commit + refresh)
+6. Повертає відповідь
+
+ВІДПОВІДЬ (200 OK):
+{
+    "message": "Користувача успішно зареєстровано",
+    "user_id": 1
+}
+
+ПОМИЛКИ:
+- 400: Email вже зареєстровано
+
+
+ЕНДПОІНТ 2: POST /api/auth/login
+---------------------------------
+ПРИЗНАЧЕННЯ: Вхід користувача через OAuth2
+
+ВХІДНІ ДАНІ (Form Data):
+- username: email користувача (OAuth2 стандарт)
+- password: пароль
+
+СХЕМА: OAuth2PasswordRequestForm
+
+АЛГОРИТМ:
+1. Шукає User в БД за email (form_data.username)
+2. Якщо користувача немає → крок 5
+3. Перевіряє пароль через verify_password()
+4. Якщо пароль невірний → крок 5
+5. Викидає HTTPException(401, "Невірний email або пароль")
+6. Створює JWT токен з user.id: create_access_token({"sub": str(user.id)})
+7. Повертає токен
+
+ВІДПОВІДЬ (200 OK):
+{
+    "access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6...",
+    "token_type": "bearer"
+}
+
+ПОМИЛКИ:
+- 401: Невірний email або пароль
+
+ВИКОРИСТАННЯ В SWAGGER:
+1. Натиснути "Authorize"
+2. Ввести username=email, password
+3. Після успішного логіну токен автоматично додається до всіх запитів
+
+
+--------------------------------------------------------------------------------
+6.2. TRANSACTIONS ROUTER (api/routers/transactions.py)
+--------------------------------------------------------------------------------
+
+ПРЕФІКС: /api/transactions
+TAG: Transactions
+АВТОРИЗАЦІЯ: JWT токен обов'язковий
+
+
+ЕНДПОІНТ 1: GET /api/transactions/
+-----------------------------------
+ПРИЗНАЧЕННЯ: Отримання всіх транзакцій поточного користувача
+
+ВХІДНІ ДАНІ: Немає (користувач визначається з токена)
+
+АЛГОРИТМ:
+1. Витягує current_user з JWT токена (через get_current_user)
+2. Робить запит до БД:
+   SELECT * FROM transactions WHERE user_id = current_user.id
+3. Повертає список транзакцій
+
+ВІДПОВІДЬ (200 OK):
+[
+    {
+        "id": 1,
+        "user_id": 5,
+        "amount": -15000,
+        "description": "Покупка в АТБ",
+        "mcc": 5411,
+        "date": "2026-03-25T14:30:00",
+        "category": "Продукти"
+    },
+    ...
+]
+
+ПОМИЛКИ:
+- 401: Токен відсутній або невалідний
+
+
+ЕНДПОІНТ 2: PATCH /api/transactions/{transaction_id}/category
+--------------------------------------------------------------
+ПРИЗНАЧЕННЯ: Оновлення категорії транзакції
+
+ПАРАМЕТРИ:
+- transaction_id (path): ID транзакції
+- new_category_id (query): ID нової категорії
+
+ПРИКЛАД:
+PATCH /api/transactions/42/category?new_category_id=3
+
+АЛГОРИТМ:
+1. Витягує current_user з токена
+2. Шукає транзакцію:
+   - id = transaction_id
+   - user_id = current_user.id (важливо для безпеки!)
+3. Якщо транзакція не знайдена → HTTP 404
+4. Шукає категорію з new_category_id
+5. Якщо категорія не знайдена → HTTP 404
+6. Оновлює transaction.category_id = new_category_id
+7. Зберігає в БД (commit)
+8. Повертає підтвердження
+
+ВІДПОВІДЬ (200 OK):
+{
+    "message": "Категорію успішно оновлено!",
+    "transaction_id": 42
+}
+
+ПОМИЛКИ:
+- 401: Немає авторизації
+- 404: Транзакцію не знайдено (або не належить користувачу)
+- 404: Категорію не знайдено
+
+
+--------------------------------------------------------------------------------
+6.3. MONOBANK ROUTER (api/routers/monobank.py)
+--------------------------------------------------------------------------------
+
+ПРЕФІКС: /api/monobank
+TAG: Monobank
+АВТОРИЗАЦІЯ: JWT токен обов'язковий
+
+
+ЕНДПОІНТ: GET /api/monobank/client-info
+----------------------------------------
+ПРИЗНАЧЕННЯ: Отримання інформації про клієнта Monobank та його рахунки
+
+ВХІДНІ ДАНІ: Немає
+
+АЛГОРИТМ:
+1. Витягує current_user з токена
+2. Перевіряє наявність current_user.monobank_token_encrypted
+3. Якщо токена немає → HTTP 400
+4. Створює екземпляр MonobankService з токеном:
+   mono_service = MonobankService(current_user.monobank_token_encrypted)
+5. Викликає mono_service.get_client_info()
+6. Повертає JSON відповідь від Monobank API
+
+ВІДПОВІДЬ (200 OK) - приклад:
+{
+    "clientId": "3MSaMMtczs",
+    "name": "Іван Петренко",
+    "webHookUrl": "",
+    "permissions": "psfj",
+    "accounts": [
+        {
+            "id": "kKGVoZuHWzqVoZuH",
+            "sendId": "uHWzqVoZu",
+            "balance": 12345678,
+            "creditLimit": 0,
+            "type": "black",
+            "currencyCode": 980,
+            "cashbackType": "UAH",
+            "maskedPan": ["537541******1234"],
+            "iban": "UA733220010000026201234567890"
+        }
+    ],
+    "jars": []
+}
+
+ПОМИЛКИ:
+- 401: Немає авторизації
+- 400: Токен Монобанку не знайдено
+
+
+================================================================================
+                    7. MONOBANK SERVICE (services/monobank.py)
+================================================================================
+
+ФАЙЛ: backend/app/services/monobank.py
+
+class MonobankService:
+    """Клас для взаємодії з Monobank API"""
+
+    ОФІЦІЙНА ДОКУМЕНТАЦІЯ:
+    https://api.monobank.ua/docs/
+
+    ЛІМІТИ API:
+    - Максимум 60 запитів на хвилину
+    - Максимум 1 запит до /statement на хвилину
+
+
+КОНСТРУКТОР:
+------------
+def __init__(self, api_token: str):
+    """Ініціалізує сервіс з токеном користувача"""
+
+    ПАРАМЕТРИ:
+    - api_token: персональний токен API з особистого кабінету Monobank
+
+    АТРИБУТИ:
+    - self.token: зберігає токен
+    - self.base_url: "https://api.monobank.ua"
+
+
+МЕТОД 1: get_client_info()
+---------------------------
+def get_client_info(self) -> dict:
+    """Отримує інформацію про клієнта та його рахунки"""
+
+    API ЕНДПОІНТ: GET /personal/client-info
+
+    ЗАГОЛОВКИ:
+    X-Token: <api_token>
+
+    ПОВЕРТАЄ:
+    - clientId: ID клієнта
+    - name: ПІБ клієнта
+    - accounts: список рахунків
+    - jars: список банок (цілей)
+
+    ВИКОРИСТАННЯ:
+    service = MonobankService(token)
+    info = service.get_client_info()
+    print(info["name"])  # "Іван Петренко"
+
+
+МЕТОД 2: get_transactions()
+----------------------------
+def get_transactions(self, account="0", days_window=30, shift_days=60) -> list:
+    """Отримує список транзакцій за вказаний період"""
+
+    ПАРАМЕТРИ:
+    - account: ID рахунку або "0" для першого рахунку
+    - days_window: скільки днів транзакцій завантажити (за замовчуванням 30)
+    - shift_days: зсув назад у часі (за замовчуванням 60 днів тому)
+
+    API ЕНДПОІНТ: GET /personal/statement/{account}/{from}/{to}
+
+    ЛОГІКА ЧАСУ:
+    1. to_time = зараз - shift_days
+       Кінцева точка = 60 днів тому від сьогодні
+
+    2. from_time = зараз - (shift_days + days_window)
+       Початкова точка = 90 днів тому (60 + 30)
+
+    3. Результат: транзакції за період від 90 до 60 днів тому
+
+    ПРИКЛАД ВИКОРИСТАННЯ:
+    # Останні 30 днів (від сьогодні)
+    service.get_transactions(days_window=30, shift_days=0)
+
+    # Історичні дані: 30 днів, але 2 місяці тому
+    service.get_transactions(days_window=30, shift_days=60)
+
+    ПОВЕРТАЄ:
+    Список словників з транзакціями:
+    [
+        {
+            "id": "ZuHWzqkKGVo=",
+            "time": 1554466347,
+            "description": "Покупка щастя",
+            "mcc": 7997,
+            "originalMcc": 7997,
+            "hold": false,
+            "amount": -95000,
+            "operationAmount": -95000,
+            "currencyCode": 980,
+            "commissionRate": 0,
+            "cashbackAmount": 19000,
+            "balance": 10050000,
+            "comment": "За каву"
+        }
+    ]
+
+    ОБРОБКА ПОМИЛОК:
+    - Якщо status_code != 200 → повертає []
+    - Потрібно реалізувати рейт-лімітинг (sleep між запитами)
+
+
+================================================================================
+            8. CATEGORIZATION SERVICE (services/categorization.py)
+================================================================================
+
+ФАЙЛ: backend/app/services/categorization.py
+
+ПРИМІТКА: Зараз це ФУНКЦІЇ, а не клас. Для курсової з ООП краще переробити на клас!
+
+
+MCC_MAPPING - СЛОВНИК КАТЕГОРІЙ:
+---------------------------------
+MCC_MAPPING = {
+    "Продукти": [5411, 5499],
+    "Кафе та ресторани": [5812, 5814],
+    "Транспорт": [4121, 4111],
+    "Здоров'я": [5912, 8011],
+    "Розваги": [5735, 7999]
+}
+
+ПОЯСНЕННЯ MCC КОДІВ:
+- 5411: Продуктові магазини, супермаркети
+- 5499: Інші продовольчі магазини
+- 5812: Ресторани
+- 5814: Фаст-фуд
+- 4121: Таксі
+- 4111: Громадський транспорт
+- 5912: Аптеки
+- 8011: Лікарі, медичні послуги
+- 5735: Музичні магазини, платформи стрімінгу
+- 7999: Розважальні заклади
+
+
+ФУНКЦІЯ: get_category_by_mcc()
+-------------------------------
+def get_category_by_mcc(mcc: int) -> str:
+    """Шукає назву категорії за MCC кодом"""
+
+    АЛГОРИТМ:
+    1. Ітерується по MCC_MAPPING
+    2. Перевіряє, чи mcc входить у список кодів
+    3. Якщо знайдено → повертає назву категорії
+    4. Якщо не знайдено → повертає "Інше"
+
+    ПРИКЛАД:
+    category = get_category_by_mcc(5411)  # "Продукти"
+    category = get_category_by_mcc(9999)  # "Інше"
+
+
+РЕКОМЕНДАЦІЇ ДЛЯ КУРСОВОЇ:
+---------------------------
+Переробити на клас для демонстрації ООП:
+
+class CategorizationService:
+    def __init__(self, mcc_mapping: dict):
+        self.mcc_mapping = mcc_mapping
+
+    def get_category_by_mcc(self, mcc: int) -> str:
+        for category_name, codes in self.mcc_mapping.items():
+            if mcc in codes:
+                return category_name
+        return "Інше"
+
+    def add_mcc_to_category(self, category: str, mcc: int):
+        """Додає новий MCC код до існуючої категорії"""
+        if category in self.mcc_mapping:
+            self.mcc_mapping[category].append(mcc)
+
+    def create_custom_category(self, name: str, mcc_codes: list):
+        """Створює нову користувацьку категорію"""
+        self.mcc_mapping[name] = mcc_codes
+
+
+================================================================================
+                    9. PYDANTIC СХЕМИ (schemas/auth.py)
+================================================================================
+
+ФАЙЛ: backend/app/schemas/auth.py
+
+ПРИЗНАЧЕННЯ: Валідація вхідних/вихідних даних API
+
+
+СХЕМА 1: UserCreate
+--------------------
+class UserCreate(BaseModel):
+    """Схема для реєстрації користувача"""
+
+    email: str
+        * Валідується як Email через Pydantic
+        * Обов'язкове поле
+
+    password: str
+        * Обов'язкове поле
+        * Мінімальна довжина не встановлена (рекомендується додати)
+
+ВИКОРИСТАННЯ:
+@router.post("/register")
+def register(user_data: UserCreate, ...):
+    # Pydantic автоматично валідує JSON
+
+
+СХЕМА 2: Token
+---------------
+class Token(BaseModel):
+    """Схема відповіді після успішного логіну"""
+
+    access_token: str
+        * JWT токен
+
+    token_type: str
+        * Завжди "bearer"
+
+ВИКОРИСТАННЯ:
+@router.post("/login", response_model=Token)
+def login(...):
+    return {"access_token": token, "token_type": "bearer"}
+
+
+РЕКОМЕНДАЦІЇ ДЛЯ РОЗШИРЕННЯ:
+-----------------------------
+Додати схеми для інших сутностей:
+
+class TransactionCreate(BaseModel):
+    amount: int
+    description: str
+    mcc: int
+    date: datetime
+
+class TransactionResponse(BaseModel):
+    id: int
+    amount: int
+    description: str
+    category: str
+    date: datetime
+
+    class Config:
+        from_attributes = True  # Для SQLAlchemy моделей
+
+
+================================================================================
+                    10. КОНФІГУРАЦІЯ (core/config.py)
+================================================================================
+
+ФАЙЛ: backend/app/core/config.py
+
+class Settings(BaseSettings):
+    """Налаштування додатку з .env файлу"""
+
+    ПОЛЯ:
+    -----
+    PROJECT_NAME: str = "Nummus API"
+        * Назва проєкту
+        * Відображається в Swagger UI
+
+    DATABASE_URL: str
+        * Рядок підключення до PostgreSQL
+        * ОБОВ'ЯЗКОВЕ поле (без default)
+        * Формат: postgresql://user:password@host:port/database
+        * Приклад: postgresql://admin:supersecretpassword@localhost:5432/nummus_db
+
+    SECRET_KEY: str = "super-secret-key-for-dev"
+        * Секретний ключ для JWT
+        * У .env має бути інше значення для продакшену
+
+    КОНФІГУРАЦІЯ:
+    -------------
+    model_config = SettingsConfigDict(
+        env_file=str(_env_file),  # Шлях до .env
+        extra="ignore"             # Ігнорувати невідомі змінні
+    )
+
+ЗНАХОДЖЕННЯ .env:
+-----------------
+_env_file = Path(__file__).resolve().parent.parent.parent / ".env"
+# backend/app/core/config.py → 3 рази .parent → backend/.env
+
+ВИКОРИСТАННЯ:
+-------------
+from core.config import settings
+
+print(settings.DATABASE_URL)
+print(settings.PROJECT_NAME)
+
+
+ПРИКЛАД .env ФАЙЛУ:
+-------------------
+DATABASE_URL=postgresql://admin:supersecretpassword@localhost:5432/nummus_db
+SECRET_KEY=your-super-secret-key-here-random-64-chars
+PROJECT_NAME=Nummus Finance API
+
+
+================================================================================
+                    11. БАЗА ДАНИХ (db/)
+================================================================================
+
+--------------------------------------------------------------------------------
+11.1. BASE (db/base.py)
+--------------------------------------------------------------------------------
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+
+ПРИЗНАЧЕННЯ:
+- Батьківський клас для всіх моделей
+- Всі моделі успадковують Base
+- Автоматично генерує таблиці з класів
+
+
+--------------------------------------------------------------------------------
+11.2. SESSION (db/session.py)
+--------------------------------------------------------------------------------
+import os
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from dotenv import load_dotenv
+
+load_dotenv()
+DATABASE_URL = os.getenv("DATABASE_URL")
+
+engine = create_engine(DATABASE_URL)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+КОМПОНЕНТИ:
+- load_dotenv(): завантажує змінні з .env
+- engine: підключення до PostgreSQL
+- SessionLocal: фабрика для створення сесій БД
+
+
+--------------------------------------------------------------------------------
+11.3. INIT DB (db/init_db.py)
+--------------------------------------------------------------------------------
+def init_db():
+    """Створює всі таблиці в базі даних"""
+    print("Створення таблиць у базі даних...")
+    Base.metadata.create_all(bind=engine)
+    print("Таблиці успішно створені")
+
+ВИКОРИСТАННЯ:
+python -m app.db.init_db
+
+ЩО РОБИТЬ:
+1. Імпортує всі моделі (User, Transaction)
+2. Витягує метадані з Base
+3. Створює SQL CREATE TABLE для кожної моделі
+4. Виконує запити в PostgreSQL
+
+
+================================================================================
+                    12. ГОЛОВНИЙ ФАЙЛ (main.py)
+================================================================================
+
+ФАЙЛ: backend/app/main.py
+
+from fastapi import FastAPI
+from api.routers import auth, transactions, monobank
+
+app = FastAPI(title="Nummus API")
+
+# Реєстрація роутерів
+app.include_router(auth.router, prefix="/api/auth", tags=["Auth"])
+app.include_router(transactions.router, prefix="/api/transactions", tags=["Transactions"])
+app.include_router(monobank.router, prefix="/api/monobank", tags=["Monobank"])
+
+ЗАПУСК:
+-------
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+SWAGGER UI:
+http://localhost:8000/docs
+
+REDOC:
+http://localhost:8000/redoc
+
+СТРУКТУРА URL:
+- /api/auth/register
+- /api/auth/login
+- /api/transactions/
+- /api/transactions/{id}/category
+- /api/monobank/client-info
+
+
+================================================================================
+                    13. DOCKER COMPOSE
+================================================================================
+
+ФАЙЛ: docker-compose.yml
+
+version: '3.8'
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: nummus_postgres
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: supersecretpassword
+      POSTGRES_DB: nummus_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:
+
+ЗАПУСК:
+docker-compose up -d
+
+ПІДКЛЮЧЕННЯ З КОДУ:
+DATABASE_URL=postgresql://admin:supersecretpassword@localhost:5432/nummus_db
+
+
+================================================================================
+                    14. ЗАЛЕЖНОСТІ (requirements.txt)
+================================================================================
+
+annotated-types==0.7.0
+anyio==4.12.1
+certifi==2026.1.4
+charset-normalizer==3.4.4
+click==8.3.1
+colorama==0.4.6
+fastapi==0.129.2
+greenlet==3.3.2
+h11==0.16.0
+idna==3.11
+psycopg2-binary==2.9.11
+pydantic==2.12.5
+pydantic_core==2.41.5
+python-dotenv==1.2.1
+python-multipart==0.0.22
+requests==2.32.5
+SQLAlchemy==2.0.46
+starlette==0.52.1
+typing_extensions==4.15.0
+urllib3==2.6.3
+uvicorn==0.41.0
+
+ВІДСУТНІ (ПОТРІБНО ДОДАТИ):
+- passlib[bcrypt] - для хешування паролів
+- python-jose[cryptography] - для JWT токенів
+
+ВСТАНОВЛЕННЯ:
+pip install -r requirements.txt
+
+
+================================================================================
+                    15. ЩО ВЖЕ ПРАЦЮЄ В ПРОЄКТІ
+================================================================================
+
+✅ Реєстрація користувачів з bcrypt хешуванням паролів
+✅ Логін з видачею JWT токенів (24 години)
+✅ Захищені ендпоінти з перевіркою токена через Depends
+✅ Підключення до PostgreSQL через SQLAlchemy ORM
+✅ 3 моделі БД: User, Transaction, Category
+✅ Ініціалізація таблиць через Base.metadata
+✅ Інтеграція з Monobank API
+    - Отримання інформації про клієнта
+    - Отримання транзакцій за період
+✅ Автоматична категоризація по MCC кодах
+✅ API для отримання списку транзакцій
+✅ API для оновлення категорії транзакції
+✅ Docker Compose для PostgreSQL
+✅ Pydantic валідація вхідних даних
+✅ Swagger UI документація (автоматична)
+✅ Dependency Injection через FastAPI Depends
+✅ Завантаження секретів з .env файлу
+
+
+================================================================================
+                            КІНЕЦЬ ДОКУМЕНТА
+================================================================================
+
+Версія: 1.0
+Дата останнього оновлення: 2026-03-31
+Автор: Система Nummus
+Призначення: Документація для нейромережі та курсової роботи з ООП
